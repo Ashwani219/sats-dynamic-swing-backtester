@@ -145,108 +145,44 @@ class StrategyStateMachine:
             elif new_pivot.pivot_type == PivotType.HH:
                 self.latest_hh = new_pivot
         
-        # STATE MACHINE LOGIC
-        
-        # If position is active, check for exit
-        if self.position and self.position.direction == PositionDirection.LONG:
-            # LONG position: exit on NEW HH
-            if self.latest_hh and self.latest_hh.confirmation_bar > self.position.entry_bar:
-                # Closing LONG
+        if self.position:
+            # Only respond to a newly confirmed pivot, not a cached historical one.
+            is_long = self.position.direction == PositionDirection.LONG
+            exit_type = PivotType.HH if is_long else PivotType.HL
+            if new_pivot and new_pivot.pivot_type == exit_type:
+                direction = 'long' if is_long else 'short'
                 exit_signal = {
-                    'direction': 'long',
-                    'price': close,  # Exit at current close (will be next open in backtester)
-                    'bar': bar_index,
-                    'exit_bar_index': bar_index,
-                    'reason': 'HH_exit',
-                    'hh_price': self.latest_hh.price,
+                    'direction': direction, 'price': close, 'bar': bar_index,
+                    'exit_bar_index': bar_index, 'reason': f'{exit_type.value}_exit',
                 }
-                
-                # Check SATS state for reversal
-                if sats_state.trend == -1:  # BEARISH
-                    # SHORT on next bar
+                if sats_state.trend == (-1 if is_long else 1):
+                    reverse = 'short' if is_long else 'long'
                     entry_signal = {
-                        'direction': 'short',
-                        'price': close,
-                        'bar': bar_index,
-                        'reason': 'reversal_from_long_hh',
-                        'sats_state': 'bearish',
+                        'direction': reverse, 'price': close, 'bar': bar_index,
+                        'reason': f'reversal_from_{direction}_{exit_type.value.lower()}',
                     }
-                    self.state = StrategyState.SHORT
-                else:  # BULLISH
-                    self.state = StrategyState.FLAT_WAIT_SHORT
-                    self.latest_hh = None  # Consume this HH
-                
-                self.position = None
-        
-        elif self.position and self.position.direction == PositionDirection.SHORT:
-            # SHORT position: exit on NEW HL
-            if self.latest_hl and self.latest_hl.confirmation_bar > self.position.entry_bar:
-                # Closing SHORT
-                exit_signal = {
-                    'direction': 'short',
-                    'price': close,
-                    'bar': bar_index,
-                    'exit_bar_index': bar_index,
-                    'reason': 'HL_exit',
-                    'hl_price': self.latest_hl.price,
-                }
-                
-                # Check SATS state for reversal
-                if sats_state.trend == 1:  # BULLISH
-                    # LONG on next bar
-                    entry_signal = {
-                        'direction': 'long',
-                        'price': close,
-                        'bar': bar_index,
-                        'reason': 'reversal_from_short_hl',
-                        'sats_state': 'bullish',
-                    }
-                    self.state = StrategyState.FLAT_WAIT_LONG
-                else:  # BEARISH
-                    self.state = StrategyState.FLAT_WAIT_SHORT
-                    self.latest_hl = None  # Consume this HL
-                
-                self.position = None
-        
-        # If no position, check for entry signals
-        if not self.position:
-            if self.state == StrategyState.FLAT_WAIT_LONG:
-                # Waiting for HL then SATS BUY
-                if self.latest_hl and self.latest_hl.confirmation_bar > (self.position.entry_bar if self.position else -1):
-                    # HL confirmed, now wait for SATS BUY
-                    if self.latest_buy_flip_bar > self.latest_hl.confirmation_bar:
-                        # BUY flip after HL - ENTER LONG
-                        entry_signal = {
-                            'direction': 'long',
-                            'price': close,
-                            'bar': bar_index,
-                            'reason': 'hl_sats_buy',
-                            'hl_bar': self.latest_hl.confirmation_bar,
-                            'hl_price': self.latest_hl.price,
-                            'buy_flip_bar': self.latest_buy_flip_bar,
-                        }
-                        self.state = StrategyState.LONG
-            
-            elif self.state == StrategyState.FLAT_WAIT_SHORT:
-                # Waiting for HH then SATS SELL
-                if self.latest_hh and self.latest_hh.confirmation_bar > (self.position.entry_bar if self.position else -1):
-                    # HH confirmed, now wait for SATS SELL
-                    if self.latest_sell_flip_bar > self.latest_hh.confirmation_bar:
-                        # SELL flip after HH - ENTER SHORT
-                        entry_signal = {
-                            'direction': 'short',
-                            'price': close,
-                            'bar': bar_index,
-                            'reason': 'hh_sats_sell',
-                            'hh_bar': self.latest_hh.confirmation_bar,
-                            'hh_price': self.latest_hh.price,
-                            'sell_flip_bar': self.latest_sell_flip_bar,
-                        }
-                        self.state = StrategyState.SHORT
-        
+            # The position remains open until the queued exit actually fills.
+            return entry_signal, exit_signal
+
+        if self.state == StrategyState.FLAT_WAIT_LONG:
+            pivot = self.latest_hl
+            if pivot and self.latest_buy_flip_bar > pivot.confirmation_bar:
+                entry_signal = {'direction': 'long', 'price': close, 'bar': bar_index,
+                                'reason': 'hl_sats_buy', 'hl_bar': pivot.confirmation_bar,
+                                'hl_price': pivot.price, 'buy_flip_bar': self.latest_buy_flip_bar}
+                self.latest_hl = None
+        elif self.state == StrategyState.FLAT_WAIT_SHORT:
+            pivot = self.latest_hh
+            if pivot and self.latest_sell_flip_bar > pivot.confirmation_bar:
+                entry_signal = {'direction': 'short', 'price': close, 'bar': bar_index,
+                                'reason': 'hh_sats_sell', 'hh_bar': pivot.confirmation_bar,
+                                'hh_price': pivot.price, 'sell_flip_bar': self.latest_sell_flip_bar}
+                self.latest_hh = None
         return entry_signal, exit_signal
 
-    def open_position(self, bar_index: int, timestamp: str, direction: str, entry_price: float) -> StrategyPosition:
+    def open_position(self, bar_index: int, timestamp: str, direction: str, entry_price: float,
+                      *, notional: Optional[float] = None,
+                      quantity: Optional[float] = None) -> StrategyPosition:
         """Open a new position.
         
         Args:
@@ -257,8 +193,12 @@ class StrategyStateMachine:
             StrategyPosition object
         """
         pos_dir = PositionDirection.LONG if direction == 'long' else PositionDirection.SHORT
-        notional = self.current_equity * self.allocation_pct
-        quantity = notional / entry_price
+        if self.position is not None:
+            raise ValueError("Cannot open a second position")
+        notional = self.current_equity * self.allocation_pct if notional is None else notional
+        quantity = notional / entry_price if quantity is None else quantity
+        self.state = StrategyState.LONG if direction == 'long' else StrategyState.SHORT
+        self.latest_hl = self.latest_hh = None
         
         self.position = StrategyPosition(
             direction=pos_dir,
@@ -314,4 +254,8 @@ class StrategyStateMachine:
             }
         ))
         
+        # Both non-reversal exits wait for a fresh short setup as before.
+        # If a reversal was queued, its fill replaces this state at the same open.
+        self.state = StrategyState.FLAT_WAIT_SHORT
         self.position = None
+        self.latest_hl = self.latest_hh = None

@@ -4,7 +4,7 @@ Research-grade Python backtester for the combined SATS (Self-Aware Trend System)
 
 ## Project Overview
 
-This backtester implements a rigorous, forward-looking replication of:
+This backtester implements a forward-only research implementation of:
 
 1. **SATS (Self-Aware Trend System)** [WillyAlgoTrader]
    - Adaptive SuperTrend with Trend Quality Index (TQI)
@@ -62,13 +62,16 @@ This backtester implements a rigorous, forward-looking replication of:
 
 - Commission: 0.05% per execution
 - Slippage: 0.05% adverse per execution
-- Applied to both entry and exit
+- Applied to both entry and exit. Commissions use the unadjusted open
+  notional. The slippage appears in the fill prices and is not charged again.
+  The trade log shows gross P&L at unadjusted opens, separate commission and
+  slippage amounts, and the result net of both.
 
 ## Data
 
 - **Instrument**: BTC/USD (15-minute candles)
-- **Period**: ~2 years (Aug 2024 - Aug 2026)
-- **Source**: CCXT or verified exchange API
+- **Period**: Determined by the user-supplied dataset; no exchange candles are bundled
+- **Source**: Local OHLCV CSV or the built-in synthetic demo
 
 ## Files Structure
 
@@ -107,9 +110,22 @@ sats-dynamic-swing-backtester/
 ```bash
 git clone https://github.com/Ashwani219/sats-dynamic-swing-backtester.git
 cd sats-dynamic-swing-backtester
-pip install -r requirements.txt
-python main.py
+python -m pip install -r requirements.txt
+python main.py --demo --output-dir outputs
 ```
+
+The demo runs entirely offline using seeded, synthetic 15-minute candles.
+It exercises the pipeline, not the strategy's performance on real BTC data.
+For your own local data:
+
+```bash
+python main.py --csv path/to/btc_15m.csv --output-dir outputs
+python -m pytest -q
+```
+
+The CSV needs `timestamp,open,high,low,close,volume`. With no options, the
+program uses `data/processed/btc_15m.csv` if present or falls back to the
+synthetic demo. It produces `trade_log.csv` and `equity_drawdown.png`.
 
 ## Key Implementation Details
 
@@ -166,7 +182,10 @@ python main.py
 
 - **Perpetual/Leverage Model**: SHORT selling is allowed (BTC perpetual equivalent)
 - **No Funding Costs**: Funding rates not modeled in v1
-- **Execution at OHLC**: Entry at next open, exit at next open
+- **Execution at OHLC**: Entry and exit fill at the open following the
+  confirmed signal, with exit before entry on a reversal. Open positions
+  are marked to market at each close and are not forced closed at the end.
+  The trade log contains closed trades only; final equity includes open P&L.
 - **No Slippage Optimization**: Flat 0.05% adverse
 - **No Optimization**: Baseline only, no parameter tuning
 
@@ -179,8 +198,9 @@ Final report includes:
 - Win rate
 - Profit factor
 - Average winner / loser
-- Sharpe ratio
-- Sortino ratio
+- Sharpe and Sortino: annualized at 35,040 periods (365 days of 15-minute
+  crypto bars; 2% annual risk-free rate). Missing or irregular timestamps,
+  nonpositive equity, or undefined risk denominators result in N/A.
 - Maximum drawdown
 - Trade count (Long/Short)
 - Exposure %

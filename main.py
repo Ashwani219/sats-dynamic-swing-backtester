@@ -3,50 +3,38 @@
 Runs the complete backtest pipeline.
 """
 
-import sys
+import argparse
 import os
 import pandas as pd
 import numpy as np
-from datetime import datetime
 import matplotlib.pyplot as plt
-import seaborn as sns
 
-# Add src to path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'src'))
-
-from src.sats_engine import SATSEngine
-from src.dynamic_swing import DynamicSwingEngine
 from src.strategy import StrategyStateMachine
 from src.backtester import Backtester
 from src.metrics import MetricsCalculator
 from src.data_fetcher import DataFetcher, DataValidator
 
 
-def create_sample_data():
+def create_sample_data(bars=512):
     """Create sample BTC 15-minute data for demonstration.
     
     Since we don't have real data yet, create synthetic data with realistic patterns.
     """
     print("Creating sample synthetic BTC 15-minute data...")
     
-    # Create date range: 2 years back from today
-    start_date = pd.Timestamp('2024-08-28')
-    end_date = pd.Timestamp('2026-08-28')
-    timestamps = pd.date_range(start_date=start_date, end=end_date, freq='15min')
-    
-    # Generate synthetic price data with trend and volatility
+    timestamps = pd.date_range(start='2024-08-28', periods=bars, freq='15min', tz='UTC')
     n = len(timestamps)
-    np.random.seed(42)
-    
+    rng = np.random.default_rng(42)
+
     # Brownian motion with drift
     drift = 0.0001
     volatility = 0.002
-    returns = np.random.normal(drift, volatility, n)
+    returns = rng.normal(drift, volatility, n)
     prices = 42000 * np.exp(np.cumsum(returns))
     
     # Add some structure: create swings
     for i in range(0, n, 100):
-        trend_direction = np.random.choice([-1, 1])
+        trend_direction = rng.choice([-1, 1])
         for j in range(i, min(i + 50, n)):
             prices[j] *= (1 + trend_direction * 0.0001)
     
@@ -54,10 +42,10 @@ def create_sample_data():
     df = pd.DataFrame({
         'timestamp': timestamps,
         'open': prices,
-        'high': prices * (1 + np.random.uniform(0, 0.005, n)),
-        'low': prices * (1 - np.random.uniform(0, 0.005, n)),
-        'close': prices * (1 + np.random.normal(0, 0.002, n)),
-        'volume': np.random.uniform(100, 1000, n),
+        'high': prices * (1 + rng.uniform(0, 0.005, n)),
+        'low': prices * (1 - rng.uniform(0, 0.005, n)),
+        'close': prices * (1 + rng.normal(0, 0.002, n)),
+        'volume': rng.uniform(100, 1000, n),
     })
     
     # Fix OHLC logic
@@ -97,35 +85,25 @@ def run_backtest(df: pd.DataFrame, initial_capital: float = 100000):
     print("Running backtest...")
     
     # Main simulation loop
-    for idx, row in df.iterrows():
+    for idx, row in enumerate(df.itertuples(index=False)):
         bar_index = idx
-        timestamp = row['timestamp'].isoformat()
-        ohlcv = {
-            'open': row['open'],
-            'high': row['high'],
-            'low': row['low'],
-            'close': row['close'],
-            'volume': row['volume'],
-        }
-        
-        # Update strategy (get signals)
+        timestamp = row.timestamp.isoformat()
+        entered, exited = backtester.process_open(bar_index, timestamp, row.open)
+        if exited:
+            trade = backtester.trades[-1]
+            strategy.close_position(bar_index, timestamp, trade.exit_price, trade.exit_reason)
+        strategy.current_equity = backtester.current_equity
+        if entered:
+            fill = backtester.pending_trade
+            strategy.open_position(bar_index, timestamp, fill['direction'], fill['entry_price'],
+                                   notional=fill['notional'], quantity=fill['quantity'])
+
+        # Evaluate the closed candle only after its open has been processed.
         entry_signal, exit_signal = strategy.update(
-            bar_index=bar_index,
-            timestamp=timestamp,
-            high=row['high'],
-            low=row['low'],
-            close=row['close'],
+            bar_index, timestamp, row.high, row.low, row.close
         )
-        
-        # Process bar in backtester
-        entry_executed, exit_executed = backtester.process_bar(
-            bar_index=bar_index,
-            timestamp=timestamp,
-            ohlcv=ohlcv,
-            entry_signal=entry_signal,
-            exit_signal=exit_signal,
-        )
-        
+        backtester.process_close(row.close, entry_signal, exit_signal)
+
         # Show progress
         if (idx + 1) % 1000 == 0:
             print(f"  Processed {idx + 1}/{len(df)} bars...")
@@ -138,7 +116,7 @@ def run_backtest(df: pd.DataFrame, initial_capital: float = 100000):
     if backtester.validate_equity_reconciliation():
         print("✓ Equity reconciliation PASSED")
     else:
-        print("✗ Equity reconciliation FAILED")
+        raise RuntimeError("Equity reconciliation failed")
     print()
     
     return backtester, strategy
@@ -189,13 +167,15 @@ def generate_reports(backtester: Backtester, df: pd.DataFrame, output_dir: str =
     print(f"Largest Loser:          ${all_metrics['largest_loser']:>15,.2f}")
     print(f"Profit Factor:          {all_metrics['profit_factor']:>15.2f}")
     print()
-    print(f"Expectancy (\$):        ${all_metrics['expectancy']:>15,.2f}")
+    print(f"Expectancy ($):        ${all_metrics['expectancy']:>15,.2f}")
     print(f"Expectancy (R):         {all_metrics['expectancy_r']:>15.2f}R")
     print(f"Max Drawdown:           {all_metrics['max_drawdown_pct']:>15.2f}%")
     print(f"Max DD Duration:        {all_metrics['max_drawdown_duration_bars']:>15} bars")
     print()
-    print(f"Sharpe Ratio:           {all_metrics['sharpe_ratio']:>15.2f}")
-    print(f"Sortino Ratio:          {all_metrics['sortino_ratio']:>15.2f}")
+    for name, key in [('Sharpe', 'sharpe_ratio'), ('Sortino', 'sortino_ratio')]:
+        value = all_metrics[key]
+        print(f"{name} Ratio (annualized): {value:.2f}" if value is not None
+              else f"{name} Ratio (annualized): N/A (irregular data or undefined denominator)")
     print(f"Avg Holding Time:       {all_metrics['avg_holding_bars']:>15.0f} bars")
     print(f"Median Holding Time:    {all_metrics['median_holding_bars']:>15.0f} bars")
     print(f"Exposure:               {all_metrics['exposure_pct']:>15.2f}%")
@@ -209,6 +189,10 @@ def generate_reports(backtester: Backtester, df: pd.DataFrame, output_dir: str =
     # Export trade log
     trade_df = metrics.to_dataframe()
     trade_log_path = os.path.join(output_dir, 'trade_log.csv')
+    if trade_df.empty:
+        from dataclasses import fields
+        from src.backtester import TradeRecord
+        trade_df = pd.DataFrame(columns=[field.name for field in fields(TradeRecord)])
     trade_df.to_csv(trade_log_path, index=False)
     print(f"✓ Trade log saved to: {trade_log_path}")
     
@@ -252,25 +236,28 @@ def main():
     print("Research-Grade Implementation")
     print("="*70 + "\n")
     
-    # Load or create data
-    data_file = 'data/processed/btc_15m.csv'
-    if os.path.exists(data_file):
+    parser = argparse.ArgumentParser(description="Run a SATS research backtest offline.")
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--demo", action="store_true", help="Use seeded synthetic 15-minute candles.")
+    inputs.add_argument("--csv", help="Use a local 15-minute OHLCV CSV.")
+    parser.add_argument("--output-dir", default="outputs", help="Directory for reports.")
+    args = parser.parse_args()
+
+    default_csv = 'data/processed/btc_15m.csv'
+    data_file = args.csv or default_csv
+    if not args.demo and (args.csv or os.path.exists(default_csv)):
         print(f"Loading data from {data_file}...")
         df = DataFetcher.load_csv(data_file)
     else:
-        print("Creating sample synthetic data for demonstration...")
         df = create_sample_data()
-    
-    # Run backtest
-    backtester, strategy = run_backtest(df, initial_capital=100000)
-    
-    # Generate reports
-    metrics = generate_reports(backtester, df)
-    
+
+    backtester, _ = run_backtest(df, initial_capital=100000)
+    generate_reports(backtester, df, output_dir=args.output_dir)
+
     print("\n" + "="*70)
     print("BACKTEST COMPLETE")
     print("="*70)
-    print(f"\nResults saved to: outputs/")
+    print(f"\nResults saved to: {args.output_dir}")
     print("  - trade_log.csv")
     print("  - equity_drawdown.png")
     print()

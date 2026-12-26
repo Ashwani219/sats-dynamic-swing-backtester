@@ -5,7 +5,7 @@ Download and validate OHLCV data for backtesting.
 
 import pandas as pd
 import numpy as np
-from typing import Optional
+from typing import Any
 import os
 from datetime import datetime, timedelta
 
@@ -40,7 +40,7 @@ class DataValidator:
     """Validate OHLCV data quality."""
 
     @staticmethod
-    def validate(df: pd.DataFrame, timeframe_minutes: int = 15) -> Dict[str, any]:
+    def validate(df: pd.DataFrame, timeframe_minutes: int = 15) -> dict[str, Any]:
         """Validate data quality.
         
         Args:
@@ -97,7 +97,7 @@ class DataValidator:
         }
 
     @staticmethod
-    def print_validation_report(result: Dict):
+    def print_validation_report(result: dict[str, Any]):
         """Print validation report."""
         print("\n" + "="*60)
         print("DATA VALIDATION REPORT")
