@@ -130,7 +130,7 @@ synthetic demo. It produces `trade_log.csv` and `equity_drawdown.png`.
 ## Key Implementation Details
 
 ### SATS Engine
-- Exact preset-resolved parameters (Crypto 24/7)
+- Uses this implementation’s Crypto 24/7 preset parameters
 - Persistent trend state (stTrend)
 - BUY/SELL flip events (state transitions only)
 - TQI (Trend Quality Index) computation
@@ -141,8 +141,11 @@ synthetic demo. It produces `trade_log.csv` and `equity_drawdown.png`.
 - Pivot detection via highest/lowest bars
 - Forward-only confirmation (no backdating)
 - Direction state tracking
-- HH/HL/LH/LL classification
-- Explicit confirmation timestamp
+- Confirmed highs compare only with prior confirmed highs, and confirmed lows
+  only with prior confirmed lows. The first confirmed high and low are
+  unclassified reference points; they do not qualify for entries or exits.
+- The initial candle only seeds both candidates. Each event is available at
+  its confirmation candle, not at the earlier extreme candle.
 
 ### Strategy State Machine
 - 4 explicit states: FLAT_WAIT_LONG, LONG, FLAT_WAIT_SHORT, SHORT
@@ -163,7 +166,7 @@ synthetic demo. It produces `trade_log.csv` and `equity_drawdown.png`.
 ## Validation
 
 - Hand-crafted test cases for all pivots
-- SATS state vs TradingView comparison
+- Controlled SATS previous-band crossing tests
 - No-lookahead verification
 - Execution timing tests
 - Equity reconciliation checks
@@ -213,6 +216,9 @@ Final report includes:
 - No partial exits
 - No dynamic position sizing
 - v1 baseline only (no optimization)
+- Tests verify the Python simulation and indicator behavior on deterministic
+  fixtures. Exact TradingView/Pine parity is not established; independent
+  bar-by-bar exports from the original scripts are needed for that check.
 
 ---
 

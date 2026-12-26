@@ -90,3 +90,29 @@ def test_annualization_uses_the_actual_15_minute_crypto_cadence():
     irregular = MetricsCalculator([], equity, 100, [times[0], times[1], times[2] + pd.Timedelta(hours=1)])
     assert irregular.sharpe_ratio() is None
     assert irregular.sortino_ratio() is None
+
+
+def test_confirmed_swing_pivots_gate_entry_and_exit(monkeypatch):
+    """Use the real swing engine; isolate only the SATS entry flip."""
+    strategy = StrategyStateMachine()
+    strategy.swing.swing_period = 2
+    sats_states = iter(SimpleNamespace(flip_up=i == 13, flip_down=False, trend=1)
+                      for i in range(17))
+    monkeypatch.setattr(strategy.sats, 'update', lambda *args: next(sats_states))
+    monkeypatch.setattr(main, 'StrategyStateMachine', lambda **kwargs: strategy)
+    # First low (bar 5) is an unclassified anchor. The higher low on bar 11
+    # confirms on 12, and the higher high on bar 14 confirms on 15.
+    prices = [100, 105, 110, 107, 101, 96, 100, 110, 115, 112, 107, 103,
+              108, 114, 118, 114, 110]
+    data = pd.DataFrame(dict(timestamp=pd.date_range('2026-01-01', periods=17, freq='15min'),
+                             open=prices, high=np.array(prices) + 2,
+                             low=np.array(prices) - 2, close=prices, volume=1))
+    engine, running = main.run_backtest(data)
+    trade, = engine.trades
+    assert (trade.entry_bar, trade.exit_bar) == (14, 16)
+    assert [event['signal_bar'] for event in engine.signal_log] == [13, 15]
+    assert trade.entry_price == pytest.approx(118 * 1.0005)
+    assert trade.exit_price == pytest.approx(110 * 0.9995)
+    assert running.position is None
+    assert engine.equity_history[-1] == pytest.approx(engine.initial_capital + trade.net_pnl)
+    assert engine.validate_equity_reconciliation()

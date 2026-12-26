@@ -1,6 +1,6 @@
 """Dynamic Swing Anchored VWAP Pivot Detection Engine
 
-Exact replication of Dynamic Swing pivot detection with NO LOOKAHEAD.
+Streaming pivot detection with no lookahead. TradingView parity is not asserted.
 """
 
 import numpy as np
@@ -52,7 +52,10 @@ class DynamicSwingEngine:
         self.pl = np.nan  # pivot low price
         self.phL = 0  # bar index of pivot high
         self.plL = 0  # bar index of pivot low
-        self.prev_pivot_price = np.nan  # previous cycle's pivot
+        self.previous_confirmed_high: Optional[float] = None
+        self.previous_confirmed_low: Optional[float] = None
+        self.last_confirmed_high_bar = -1
+        self.last_confirmed_low_bar = -1
         
         # History
         self.history = {
@@ -101,38 +104,35 @@ class DynamicSwingEngine:
             self.pl = low
             self.plL = bar_index
         
-        # Update direction based on which pivot is more recent
+        # The first candle initializes both candidates; identical timestamps do
+        # not establish a first reversal. Otherwise keep the existing direction
+        # convention (a candidate high must be newer to indicate an uptrend).
         self.prev_direction = self.direction
-        self.direction = 1 if self.phL > self.plL else -1
+        if bar_index:
+            self.direction = 1 if self.phL > self.plL else -1
         self.history["direction"].append(self.direction)
-        
-        # Detect direction change (pivot confirmation)
+
         new_pivot = None
         if self.direction != self.prev_direction:
-            # Direction changed - confirm the pivot
-            if self.direction == 1:  # Now in uptrend, so low was pivot
-                pivot_price = self.pl
-                pivot_bar = self.plL
-                
-                # Classify: HL vs LL
-                if np.isnan(self.prev_pivot_price):
-                    pivot_type = PivotType.HL  # First pivot, assume HL
-                else:
-                    pivot_type = PivotType.HL if pivot_price > self.prev_pivot_price else PivotType.LL
-                
-                self.prev_pivot_price = self.ph  # For next cycle
-            else:  # Now in downtrend, so high was pivot
-                pivot_price = self.ph
-                pivot_bar = self.phL
-                
-                # Classify: HH vs LH
-                if np.isnan(self.prev_pivot_price):
-                    pivot_type = PivotType.LH  # First pivot, assume LH
-                else:
-                    pivot_type = PivotType.HH if pivot_price > self.prev_pivot_price else PivotType.LH
-                
-                self.prev_pivot_price = self.pl  # For next cycle
-            
+            if self.direction == 1:  # The preceding downswing has ended.
+                pivot_price, pivot_bar = self.pl, self.plL
+                previous = self.previous_confirmed_low
+                if pivot_bar <= self.last_confirmed_low_bar:
+                    return None
+                pivot_type = (PivotType.NONE if previous is None else
+                              PivotType.HL if pivot_price > previous else PivotType.LL)
+                self.previous_confirmed_low = pivot_price
+                self.last_confirmed_low_bar = pivot_bar
+            else:  # The preceding upswing has ended.
+                pivot_price, pivot_bar = self.ph, self.phL
+                previous = self.previous_confirmed_high
+                if pivot_bar <= self.last_confirmed_high_bar:
+                    return None
+                pivot_type = (PivotType.NONE if previous is None else
+                              PivotType.HH if pivot_price > previous else PivotType.LH)
+                self.previous_confirmed_high = pivot_price
+                self.last_confirmed_high_bar = pivot_bar
+
             new_pivot = SwingPivot(
                 bar_index=pivot_bar,
                 confirmation_bar=bar_index,
@@ -140,10 +140,9 @@ class DynamicSwingEngine:
                 pivot_type=pivot_type,
                 direction=self.direction,
             )
-            
             self.confirmed_pivots.append(new_pivot)
             self.last_pivot_index = len(self.confirmed_pivots) - 1
-        
+
         return new_pivot
 
     def get_latest_hl(self, after_bar: int = -1) -> Optional[SwingPivot]:
