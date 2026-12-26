@@ -35,35 +35,34 @@ class TestStrategyStateMachine:
         assert exit_sig is None
 
     def test_sats_flip_tracking(self):
-        """Test that SATS flips are tracked."""
         strategy = StrategyStateMachine()
-        
-        # Add bars to trigger SATS flip
-        for i in range(50):
-            high = 100.0 + i
-            low = 90.0 + i
-            close = 95.0 + i
-            strategy.update(i, f"bar_{i}", high, low, close)
-        
-        # Latest SATS state should be tracked
-        assert strategy.latest_buy_flip_bar >= 0 or strategy.latest_sell_flip_bar >= 0
+        # SATS starts bullish: an advancing sequence need not emit any flip.
+        for i in range(8):
+            price = 100.0 + i
+            strategy.update(i, str(i), price + 1, price - 1, price)
+        assert (strategy.latest_buy_flip_bar, strategy.latest_sell_flip_bar) == (-1, -1)
+
+        lower = strategy.sats_history[-1].lower_band
+        price = lower - 10
+        strategy.update(8, "8", price + 1, price - 1, price)
+        assert strategy.sats_history[-1].flip_down
+        assert (strategy.latest_buy_flip_bar, strategy.latest_sell_flip_bar) == (-1, 8)
+
+        upper = strategy.sats_history[-1].upper_band
+        price = upper + 10
+        strategy.update(9, "9", price + 1, price - 1, price)
+        assert strategy.sats_history[-1].flip_up
+        assert (strategy.latest_buy_flip_bar, strategy.latest_sell_flip_bar) == (9, 8)
 
     def test_dynamic_swing_tracking(self):
-        """Test that Dynamic Swing pivots are tracked."""
         strategy = StrategyStateMachine()
-        
-        # Create uptrend then downtrend (should generate pivot)
-        prices = [
-            (100, 90, 95), (102, 92, 98), (104, 94, 101),
-            (103, 93, 100), (102, 92, 99), (101, 91, 98),
-            (99, 89, 97),  # Direction changes
-        ]
-        
-        for i, (h, l, c) in enumerate(prices):
-            strategy.update(i, f"bar_{i}", h, l, c)
-        
-        # Should have tracked pivot
-        assert strategy.latest_hh is not None or strategy.latest_hl is not None
+        strategy.swing.swing_period = 2
+        path = [100, 105, 110, 107, 101, 96, 100, 110, 115, 112, 107, 103, 108]
+        for i, price in enumerate(path):
+            strategy.update(i, str(i), price + 2, price - 2, price)
+        assert len(strategy.swing_history) == 4
+        assert strategy.latest_hh.confirmation_bar == 9
+        assert strategy.latest_hl.confirmation_bar == 12
 
     def test_no_position_overlap(self):
         """Test that multiple positions cannot be open simultaneously."""

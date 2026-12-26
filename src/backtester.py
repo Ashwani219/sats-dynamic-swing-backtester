@@ -3,11 +3,10 @@
 Bar-by-bar forward simulation with next-bar-open execution.
 """
 
-import pandas as pd
 import numpy as np
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import List, Optional, Tuple
-from datetime import datetime, timedelta
+from math import isclose
 
 
 @dataclass
@@ -81,61 +80,37 @@ class Backtester:
         self.equity_history = [initial_capital]
         self.signal_log = []  # Detailed signal/state log
 
-    def _apply_costs(self, nominal: float, cost_pct: float) -> float:
-        """Apply commission and slippage to a trade.
-        
-        Args:
-            nominal: nominal trade size
-            cost_pct: commission + slippage %
-        
-        Returns:
-            cost in dollars
-        """
-        return nominal * (cost_pct / 100.0)
-
-    def process_bar(self, bar_index: int, timestamp: str, ohlcv: dict, 
-                    entry_signal: Optional[dict], exit_signal: Optional[dict]) -> Tuple[bool, bool]:
-        """Process a single bar.
-        
-        Args:
-            bar_index: bar number
-            timestamp: bar timestamp
-            ohlcv: {'open', 'high', 'low', 'close', 'volume'}
-            entry_signal: entry signal from strategy (or None)
-            exit_signal: exit signal from strategy (or None)
-        
-        Returns:
-            (entry_executed, exit_executed)
-        """
+    def process_open(self, bar_index: int, timestamp: str, open_price: float) -> Tuple[bool, bool]:
+        """Fill the last close's orders, closing before opening on a reversal."""
         self.bar_index = bar_index
-        open_price = ohlcv['open']
-        close_price = ohlcv['close']
-        
-        entry_executed = False
-        exit_executed = False
-        
-        # STEP 1: Execute pending exit from previous bar (next-bar-open)
-        if self.pending_exit:
-            exit_executed = self._execute_exit(timestamp, open_price, self.pending_exit)
-            self.pending_exit = None
-        
-        # STEP 2: Execute pending entry from previous bar (next-bar-open)
-        if self.pending_entry:
-            entry_executed = self._execute_entry(timestamp, open_price, self.pending_entry)
-            self.pending_entry = None
-        
-        # STEP 3: Queue exit signal for next bar
-        if exit_signal and not entry_executed:  # Don't queue exit if we just entered
-            self.pending_exit = exit_signal
-        
-        # STEP 4: Queue entry signal for next bar
-        if entry_signal and not exit_executed:  # Don't queue entry if we just exited
-            self.pending_entry = entry_signal
-        
-        # Update equity history
-        self.equity_history.append(self.current_equity)
-        
-        return entry_executed, exit_executed
+        exit_signal, self.pending_exit = self.pending_exit, None
+        entry_signal, self.pending_entry = self.pending_entry, None
+        exited = bool(exit_signal and self._execute_exit(timestamp, open_price, exit_signal))
+        entered = bool(entry_signal and not hasattr(self, "pending_trade")
+                       and self._execute_entry(timestamp, open_price, entry_signal))
+        return entered, exited
+
+    def process_close(self, close_price: float, entry_signal: Optional[dict],
+                      exit_signal: Optional[dict]) -> None:
+        """Mark open P&L and queue confirmed signals for the next open."""
+        self.pending_entry = entry_signal
+        self.pending_exit = exit_signal
+        self.last_close = close_price
+        self.equity_history.append(self.marked_equity(close_price))
+
+    def marked_equity(self, close_price: float) -> float:
+        position = getattr(self, "pending_trade", None)
+        if position is None:
+            return self.current_equity
+        side = 1 if position['direction'] == 'long' else -1
+        return self.current_equity + side * (close_price - position['entry_price']) * position['quantity']
+
+    def process_bar(self, bar_index: int, timestamp: str, ohlcv: dict,
+                    entry_signal: Optional[dict], exit_signal: Optional[dict]) -> Tuple[bool, bool]:
+        """Compatibility wrapper for callers supplying their own signals."""
+        filled = self.process_open(bar_index, timestamp, ohlcv['open'])
+        self.process_close(ohlcv['close'], entry_signal, exit_signal)
+        return filled
 
     def _execute_entry(self, timestamp: str, entry_price: float, entry_signal: dict) -> bool:
         """Execute a pending entry signal.
@@ -147,8 +122,9 @@ class Backtester:
         notional = self.current_equity * self.allocation_pct
         quantity = notional / entry_price
         
-        # Apply entry costs
-        entry_cost = self._apply_costs(notional, self.commission_pct + self.slippage_pct)
+        equity_before = self.current_equity
+        # Commission is a cash charge; slippage is already in the fill price.
+        entry_cost = notional * self.commission_pct / 100
         self.current_equity -= entry_cost
         
         # Adjust entry price for slippage
@@ -160,18 +136,20 @@ class Backtester:
         # Store pending trade
         self.pending_trade = {
             'direction': direction,
-            'entry_bar': entry_signal['bar'],
+            'entry_bar': self.bar_index,
             'entry_timestamp': timestamp,
             'entry_price': adjusted_entry,
-            'entry_equity': self.current_equity,
+            'entry_equity': equity_before,
             'quantity': quantity,
             'notional': notional,
             'entry_cost': entry_cost,
+            'raw_entry_price': entry_price,
             'entry_signal': entry_signal,
         }
         
         self.signal_log.append({
-            'bar': entry_signal['bar'],
+            'bar': self.bar_index,
+            'signal_bar': entry_signal['bar'],
             'timestamp': timestamp,
             'event': f'{direction.upper()}_ENTRY',
             'price': adjusted_entry,
@@ -200,7 +178,7 @@ class Backtester:
         
         # Apply exit costs
         exit_notional = exit_price * quantity
-        exit_cost = self._apply_costs(exit_notional, self.commission_pct + self.slippage_pct)
+        exit_cost = exit_notional * self.commission_pct / 100
         
         # Adjust exit price for slippage
         if direction == 'long':
@@ -208,20 +186,17 @@ class Backtester:
         else:  # short
             adjusted_exit = exit_price * (1.0 + self.slippage_pct / 100.0)
         
-        # Calculate P&L
-        if direction == 'long':
-            gross_pnl = (adjusted_exit - entry_price) * quantity
-        else:  # short
-            gross_pnl = (entry_price - adjusted_exit) * quantity
-        
-        total_costs = trade_data['entry_cost'] + exit_cost
-        net_pnl = gross_pnl - total_costs
-        
-        # Update equity
-        self.current_equity += gross_pnl - exit_cost
-        
+        # Break out costs for reporting and deduct each exactly once.
+        side = 1 if direction == 'long' else -1
+        gross_pnl = side * (exit_price - trade_data['raw_entry_price']) * quantity
+        slippage = (abs(entry_price - trade_data['raw_entry_price'])
+                    + abs(adjusted_exit - exit_price)) * quantity
+        commission = trade_data['entry_cost'] + exit_cost
+        net_pnl = gross_pnl - commission - slippage
+        self.current_equity += net_pnl + trade_data['entry_cost']
+
         # Holding time
-        holding_bars = exit_signal['exit_bar_index'] - entry_bar
+        holding_bars = self.bar_index - entry_bar
         holding_minutes = holding_bars * 15  # 15-minute candles
         
         # Classification
@@ -239,14 +214,14 @@ class Backtester:
             entry_equity=entry_equity,
             quantity=quantity,
             notional=notional,
-            exit_bar=exit_signal['exit_bar_index'],
+            exit_bar=self.bar_index,
             exit_timestamp=timestamp,
             exit_price=adjusted_exit,
             holding_bars=holding_bars,
             holding_minutes=holding_minutes,
             gross_pnl=gross_pnl,
-            commission=total_costs,
-            slippage=exit_cost,
+            commission=commission,
+            slippage=slippage,
             net_pnl=net_pnl,
             pnl_pct=(net_pnl / notional) * 100 if notional > 0 else 0,
             return_pct=(net_pnl / entry_equity) * 100 if entry_equity > 0 else 0,
@@ -258,7 +233,8 @@ class Backtester:
         self.trades.append(trade)
         
         self.signal_log.append({
-            'bar': exit_signal['exit_bar_index'],
+            'bar': self.bar_index,
+            'signal_bar': exit_signal['exit_bar_index'],
             'timestamp': timestamp,
             'event': f'{direction.upper()}_EXIT',
             'price': adjusted_exit,
@@ -284,21 +260,13 @@ class Backtester:
         return drawdown
 
     def validate_equity_reconciliation(self) -> bool:
-        """Validate that equity reconciles with trades.
-        
-        Returns:
-            True if reconciliation passes
-        """
-        calculated_equity = self.initial_capital
-        for trade in self.trades:
-            calculated_equity += trade.net_pnl
-        
-        # Allow small floating point differences
-        diff = abs(calculated_equity - self.current_equity)
-        if diff > 0.01:  # $0.01 tolerance
-            print(f"WARNING: Equity reconciliation failed. Diff: ${diff:.2f}")
-            print(f"  Calculated: ${calculated_equity:.2f}")
-            print(f"  Current: ${self.current_equity:.2f}")
+        """Reconcile closed-trade P&L, open commission and marked equity."""
+        expected = self.initial_capital + sum(trade.net_pnl for trade in self.trades)
+        position = getattr(self, 'pending_trade', None)
+        if position is not None:
+            expected -= position['entry_cost']
+        if not isclose(expected, self.current_equity, rel_tol=0, abs_tol=0.01):
             return False
-        
-        return True
+        if hasattr(self, 'last_close'):
+            expected = self.marked_equity(self.last_close)
+        return isclose(expected, self.equity_history[-1], rel_tol=0, abs_tol=0.01)

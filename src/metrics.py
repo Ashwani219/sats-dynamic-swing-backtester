@@ -130,40 +130,35 @@ class MetricsCalculator:
         
         return max_dd_pct, duration
 
-    def sharpe_ratio(self, rf_rate: float = 0.02) -> float:
-        """Sharpe ratio (annualized).
-        
-        Assumes daily returns and 252 trading days.
-        """
-        if len(self.equity) < 2:
-            return 0.0
-        
-        returns = np.diff(self.equity) / self.equity[:-1]
-        excess_returns = returns - (rf_rate / 252)
-        
-        if np.std(excess_returns) == 0:
-            return 0.0
-        
-        return (np.mean(excess_returns) / np.std(excess_returns)) * np.sqrt(252)
+    def _excess_15m_returns(self, annual_rf: float):
+        """Use a 365-day annualization convention for regular 24/7 bars."""
+        if len(self.timestamps) < 2 or len(self.equity) != len(self.timestamps) + 1:
+            return None
+        index = pd.DatetimeIndex(pd.to_datetime(self.timestamps, errors='coerce', utc=True))
+        if index.isna().any() or not (index[1:] - index[:-1] == pd.Timedelta(minutes=15)).all():
+            return None
+        if not np.isfinite(self.equity).all() or (self.equity <= 0).any():
+            return None
+        periods = 365 * 24 * 4
+        return np.diff(self.equity) / self.equity[:-1] - annual_rf / periods, periods
 
-    def sortino_ratio(self, rf_rate: float = 0.02) -> float:
-        """Sortino ratio (annualized, downside only).
-        
-        Assumes 252 trading days.
-        """
-        if len(self.equity) < 2:
-            return 0.0
-        
-        returns = np.diff(self.equity) / self.equity[:-1]
-        excess_returns = returns - (rf_rate / 252)
-        
-        downside_returns = np.minimum(excess_returns, 0)
-        downside_std = np.std(downside_returns)
-        
-        if downside_std == 0:
-            return 0.0
-        
-        return (np.mean(excess_returns) / downside_std) * np.sqrt(252)
+    def sharpe_ratio(self, rf_rate: float = 0.02) -> float | None:
+        """Annualized Sharpe on complete, regular 15-minute crypto data."""
+        sample = self._excess_15m_returns(rf_rate)
+        if sample is None:
+            return None
+        excess, periods = sample
+        risk = np.std(excess)
+        return float(np.mean(excess) / risk * np.sqrt(periods)) if risk > 0 else None
+
+    def sortino_ratio(self, rf_rate: float = 0.02) -> float | None:
+        """Annualized Sortino using downside RMS of 15-minute excess returns."""
+        sample = self._excess_15m_returns(rf_rate)
+        if sample is None:
+            return None
+        excess, periods = sample
+        risk = np.sqrt(np.mean(np.minimum(excess, 0) ** 2))
+        return float(np.mean(excess) / risk * np.sqrt(periods)) if risk > 0 else None
 
     def avg_holding_time(self) -> float:
         """Average holding time in bars."""

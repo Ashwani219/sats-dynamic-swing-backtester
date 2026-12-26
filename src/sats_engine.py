@@ -1,6 +1,6 @@
 """SATS (Self-Aware Trend System) Engine Implementation
 
-Exact replication of SATS Pine Script v6 with Crypto 24/7 preset.
+Python research implementation using Crypto 24/7 preset parameters.
 """
 
 import numpy as np

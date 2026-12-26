@@ -1,6 +1,5 @@
 """Unit Tests for Dynamic Swing Engine"""
 
-import pytest
 from src.dynamic_swing import DynamicSwingEngine, PivotType
 
 
@@ -33,144 +32,66 @@ class TestDynamicSwingEngine:
         
         assert swing.direction == 1
 
-    def test_pivot_confirmation_no_lookahead(self):
-        """Test that pivots are confirmed forward-only (no lookahead).
-        
-        This is the critical "no lookahead" test.
-        """
-        swing = DynamicSwingEngine(swing_period=5)
-        
-        # Create uptrend then downtrend
-        prices = [
-            (100, 90, 95),   # bar 0
-            (102, 92, 98),   # bar 1
-            (104, 94, 101),  # bar 2 - highest so far
-            (103, 93, 100),  # bar 3
-            (102, 92, 99),   # bar 4
-            (101, 91, 98),   # bar 5
-            (99, 89, 97),    # bar 6 - direction changes here (from up to down)
-        ]
-        
-        for i, (h, l, c) in enumerate(prices):
-            pivot = swing.update(high=h, low=l, close=c)
-            print(f"Bar {i}: dir={swing.direction}, prev_dir={swing.prev_direction}, pivot={pivot}")
-        
-        # Pivot should be confirmed on bar 6 (where direction changed)
-        assert len(swing.confirmed_pivots) == 1
-        pivot = swing.confirmed_pivots[0]
-        assert pivot.confirmation_bar == 6  # NOT bar 2 (where high occurred)
-        assert pivot.pivot_type == PivotType.LH  # Lower High (bearish)
+    @staticmethod
+    def feed(swing, prices):
+        return [swing.update(price + 2, price - 2, price) for price in prices]
 
-    def test_hl_detection(self):
-        """Test HL (Higher Low) pivot detection."""
-        swing = DynamicSwingEngine(swing_period=5)
-        
-        # Downtrend then uptrend
-        prices = [
-            (100, 90, 95),   # Down
-            (99, 89, 94),    # Down
-            (98, 88, 93),    # Down - lowest
-            (99, 89, 94),    # Up
-            (100, 90, 95),   # Up
-            (101, 91, 96),   # Up - changes to uptrend
+    def test_pivot_confirmation_no_lookahead(self):
+        swing = DynamicSwingEngine(swing_period=2)
+        # With period 2 and rising/declining ranges, the first down candle
+        # confirms the preceding high. The next up candle confirms the low.
+        prices = [100, 105, 110, 107, 101, 96, 100]
+        assert self.feed(swing, prices[:3]) == [None, None, None]
+        high, _, _, low = self.feed(swing, prices[3:])
+        assert (high.bar_index, high.confirmation_bar, high.price, high.direction) == (2, 3, 112, -1)
+        assert (low.bar_index, low.confirmation_bar, low.price, low.direction) == (5, 6, 94, 1)
+        assert high.pivot_type == low.pivot_type == PivotType.NONE
+        # Neither has a same-side predecessor, so neither qualifies for trade.
+        assert swing.get_latest_hh() is None
+        assert swing.get_latest_hl() is None
+
+    def test_hl_detection_and_latest_boundary(self):
+        swing = DynamicSwingEngine(swing_period=2)
+        # Lows at bars 5/11/17 are 94, 101, and 103. Each is confirmed
+        # by the following up candle, so the latter two are higher lows.
+        prices = [100, 105, 110, 107, 101, 96, 100, 110, 115, 112,
+                  107, 103, 108, 114, 118, 114, 110, 105, 108]
+        self.feed(swing, prices)
+        highs = [pivot for pivot in swing.confirmed_pivots if pivot.pivot_type == PivotType.HH]
+        assert [(pivot.bar_index, pivot.confirmation_bar, pivot.price) for pivot in highs] == [
+            (8, 9, 117), (14, 15, 120)
         ]
-        
-        for h, l, c in prices:
-            swing.update(high=h, low=l, close=c)
-        
-        # Should detect HL (Higher Low)
-        assert len(swing.confirmed_pivots) >= 1
-        # Latest should be HL
-        if len(swing.confirmed_pivots) > 0:
-            latest_pivot = swing.confirmed_pivots[-1]
-            if latest_pivot.pivot_type == PivotType.HL:
-                assert latest_pivot.direction == 1  # Now in uptrend
+        lows = [pivot for pivot in swing.confirmed_pivots if pivot.pivot_type == PivotType.HL]
+        assert [(pivot.bar_index, pivot.confirmation_bar, pivot.price) for pivot in lows] == [
+            (11, 12, 101), (17, 18, 103)
+        ]
+        assert swing.get_latest_hl(after_bar=17) == lows[-1]
+        assert swing.get_latest_hl(after_bar=18) is None
+
+    def test_lower_high_and_lower_low_use_same_side_reference(self):
+        swing = DynamicSwingEngine(swing_period=2)
+        # 107 is below the prior high 112, but above the preceding low 88.
+        # Classifying with that opposite-side price would report a false HH.
+        self.feed(swing, [100, 110, 90, 105, 85, 100])
+        lower_high = swing.get_latest_lh()
+        assert (lower_high.bar_index, lower_high.confirmation_bar, lower_high.price) == (3, 4, 107)
+        lower_low = swing.get_latest_ll()
+        assert (lower_low.bar_index, lower_low.confirmation_bar, lower_low.price) == (4, 5, 83)
 
     def test_no_pivot_reuse(self):
-        """Test that confirmed pivots are not reused.
-        
-        Once a pivot is confirmed, it should not be returned again.
-        """
-        swing = DynamicSwingEngine(swing_period=5)
-        
-        # Create uptrend then downtrend
-        prices = [
-            (100, 90, 95),
-            (102, 92, 98),
-            (104, 94, 101),
-            (103, 93, 100),
-            (102, 92, 99),
-            (101, 91, 98),
-            (99, 89, 97),   # Direction changes, pivot confirmed
-        ]
-        
-        pivots_returned = []
-        for h, l, c in prices:
-            pivot = swing.update(high=h, low=l, close=c)
-            if pivot:
-                pivots_returned.append(pivot)
-        
-        # Only 1 pivot should be returned (at direction change)
-        assert len(pivots_returned) == 1
-        
-        # Continue trading - no new pivots from same bars
-        prices2 = [
-            (98, 88, 96),
-            (97, 87, 95),
-        ]
-        
-        for h, l, c in prices2:
-            pivot = swing.update(high=h, low=l, close=c)
-            assert pivot is None  # No new pivots
+        swing = DynamicSwingEngine(swing_period=2)
+        _, _, _, first, *_ = self.feed(swing, [100, 105, 110, 107, 101, 96, 100])
+        # After that high is confirmed, equal bars leave the tracked extrema
+        # unchanged. More up candles don't emit any pivot until a reversal.
+        assert self.feed(swing, [100, 100, 101, 102, 103]) == [None] * 5
+        assert sum(p.bar_index == first.bar_index and p.direction == first.direction
+                   for p in swing.confirmed_pivots) == 1
 
-    def test_get_latest_hl(self):
-        """Test getting latest HL pivot."""
-        swing = DynamicSwingEngine(swing_period=5)
-        
-        # Create multiple cycles
-        prices = [
-            # Downtrend
-            (100, 90, 95), (99, 89, 94), (98, 88, 93),
-            # Uptrend (HL confirmed at bar 6)
-            (99, 89, 94), (100, 90, 95), (101, 91, 96),
-            # Downtrend again (LH confirmed)
-            (100, 90, 95), (99, 89, 94),
-            # Back to uptrend (HL confirmed)
-            (100, 90, 95), (101, 91, 96),
-        ]
-        
-        for h, l, c in prices:
-            swing.update(high=h, low=l, close=c)
-        
-        latest_hl = swing.get_latest_hl()
-        assert latest_hl is not None
-        assert latest_hl.pivot_type == PivotType.HL
-
-    def test_multiple_pivots_sequence(self):
-        """Test sequence of multiple pivot confirmations."""
-        swing = DynamicSwingEngine(swing_period=5)
-        
-        # Zig-zag pattern
-        prices = [
-            # Down
-            (100, 90, 95), (99, 89, 94), (98, 88, 93),
-            # Up (HL)
-            (99, 89, 94), (100, 90, 95), (101, 91, 96),
-            # Down (HH)
-            (100, 90, 95), (99, 89, 94), (98, 88, 93),
-            # Up (HL again)
-            (99, 89, 94), (100, 90, 95), (101, 91, 96),
-        ]
-        
-        pivot_count = 0
-        for h, l, c in prices:
-            pivot = swing.update(high=h, low=l, close=c)
-            if pivot:
-                pivot_count += 1
-                print(f"Pivot confirmed: {pivot.pivot_type} at bar {pivot.confirmation_bar}")
-        
-        # Should have multiple pivots
-        assert pivot_count >= 2
+    def test_same_side_equal_extreme_keeps_existing_classification_convention(self):
+        swing = DynamicSwingEngine(swing_period=2)
+        self.feed(swing, [100, 110, 90, 110, 90, 100])
+        assert swing.get_latest_hh() is None  # Equal high isn't higher.
+        assert swing.get_latest_hl() is None  # Equal low isn't higher.
 
     def test_history_tracking(self):
         """Test that history is tracked."""
